@@ -12,7 +12,8 @@ available in the `redisvl.utils.vectorize.text` module for backwards
 compatibility:
 
 - `VoyageAITextVectorizer` → Use `VoyageAIVectorizer` instead
-- `VertexAITextVectorizer` → Use `VertexAIVectorizer` instead
+- `VertexAITextVectorizer` → Use `GoogleGenAIVectorizer` instead
+  (`VertexAIVectorizer` is itself deprecated; see below)
 - `BedrockTextVectorizer` → Use `BedrockVectorizer` instead
 - `CustomTextVectorizer` → Use `CustomVectorizer` instead
 
@@ -187,7 +188,9 @@ Initialize the OpenAI vectorizer.
   * **model** (*str*) – Model to use for embedding. Defaults to
     ‘text-embedding-ada-002’.
   * **api_config** (*Optional* *[* *Dict* *]* *,* *optional*) – Dictionary containing the
-    API key and any additional OpenAI API options. Defaults to None.
+    API key and any additional OpenAI API options. The API key
+    falls back to the `OPENAI_API_KEY` environment variable when it
+    is missing or empty. Defaults to None.
   * **dtype** (*str*) – the default datatype to use when embedding text as byte arrays.
     Used when setting as_buffer=True in calls to embed() and embed_many().
     Defaults to ‘float32’.
@@ -305,9 +308,13 @@ Return the type of vectorizer.
 <a id="vertexaivectorizer-api"></a>
 
 {{< note >}}
-For backwards compatibility, an alias `VertexAITextVectorizer` is available
-in the `redisvl.utils.vectorize.text` module. This alias is deprecated
-as of version 0.13.0 and will be removed in a future major release.
+`VertexAIVectorizer` is **deprecated**. It uses Google’s Vertex AI
+model-garden SDK, which Google has deprecated with a scheduled removal. Use
+[GoogleGenAIVectorizer](#googlegenaivectorizer) for text
+embeddings on the supported `google-genai` SDK. The alias
+`VertexAITextVectorizer` (in `redisvl.utils.vectorize.text`) is likewise
+deprecated. Multimodal (image/video) migration is tracked in
+[issue #620](https://github.com/redis/redis-vl-python/issues/620).
 {{< /note >}}
 
 ### `class VertexAIVectorizer(model='textembedding-gecko', api_config=None, dtype='float32', cache=None, *, dims=None)`
@@ -386,7 +393,9 @@ Initialize the VertexAI vectorizer.
   * **model** (*str*) – Model to use for embedding. Defaults to
     ‘textembedding-gecko’.
   * **api_config** (*Optional* *[* *Dict* *]* *,* *optional*) – Dictionary containing the
-    API config details. Defaults to None.
+    API config details. `project_id` and `location` fall back
+    to the `GCP_PROJECT_ID` and `GCP_LOCATION` environment
+    variables when missing or empty. Defaults to None.
   * **dtype** (*str*) – the default datatype to use when embedding text as byte arrays.
     Used when setting as_buffer=True in calls to embed() and embed_many().
     Defaults to ‘float32’.
@@ -428,6 +437,123 @@ Configuration for the model, should be a dictionary conforming to [ConfigDict][p
 
 Return the type of vectorizer.
 
+## GoogleGenAIVectorizer
+
+<a id="googlegenaivectorizer-api"></a>
+
+### `class GoogleGenAIVectorizer(model='gemini-embedding-001', api_config=None, dtype='float32', cache=None, task_type=None, output_dimensionality=None, *, dims=None)`
+
+Bases: `BaseVectorizer`
+
+The GoogleGenAIVectorizer creates embeddings with Google’s google-genai
+SDK, the supported replacement for the deprecated Vertex AI model-garden SDK
+used by `VertexAIVectorizer`.
+
+One client, two backends. google-genai reaches both of Google’s embedding
+backends; this vectorizer auto-selects one from your config/environment (or an
+explicit override):
+
+- **Vertex AI / Gemini Enterprise** (GCP project auth) — for existing Vertex users.
+- **Gemini Developer API** (a single API key) — the simplest way to get started.
+
+Credentials are resolved in this order (explicit beats ambient):
+
+1. Explicit override — `api_config={"backend": "vertex" | "gemini"}`.
+2. Explicit creds in `api_config` — `api_key` selects Gemini; `project_id`
+   (+ `location`) selects Vertex.
+3. Environment — a project (`GOOGLE_CLOUD_PROJECT` | `GCP_PROJECT_ID` with
+   `GOOGLE_CLOUD_LOCATION` | `GCP_LOCATION` and Application Default
+   Credentials via `GOOGLE_APPLICATION_CREDENTIALS`) selects Vertex; otherwise
+   `GEMINI_API_KEY` | `GOOGLE_API_KEY` selects Gemini. If both a project and a
+   key are present, Vertex wins.
+
+Install the client with `pip install redisvl[google-genai]`.
+
+{{< note >}}
+The default model `gemini-embedding-001` returns **3072-dimensional**
+vectors (≈4× the width of the legacy `textembedding-gecko`, so ≈4× the
+index memory). A reduced `output_dimensionality` returns shorter vectors that
+Google does **not** re-normalize; this is invisible under the COSINE metric
+(scale-invariant) but matters for inner-product / L2 — normalize yourself if your
+index needs it. Embeddings from different models (or dimensions) are not
+interchangeable — reindex when you change them.
+{{< /note >}}
+
+```python
+# Vertex AI backend
+from redisvl.utils.vectorize import GoogleGenAIVectorizer
+
+vectorizer = GoogleGenAIVectorizer(
+    model="gemini-embedding-001",
+    api_config={
+        "project_id": "your-gcp-project",  # or set GOOGLE_CLOUD_PROJECT
+        "location": "us-central1",         # or set GOOGLE_CLOUD_LOCATION
+    },
+)
+embedding = vectorizer.embed("Hello, world!")
+
+# Gemini Developer API backend
+vectorizer = GoogleGenAIVectorizer(
+    model="gemini-embedding-001",
+    api_config={"api_key": "your-gemini-api-key"},  # or set GEMINI_API_KEY
+)
+
+# Reduced dimensions (Matryoshka) + caching
+from redisvl.extensions.cache.embeddings import EmbeddingsCache
+
+vectorizer = GoogleGenAIVectorizer(
+    model="gemini-embedding-001",
+    output_dimensionality=768,
+    cache=EmbeddingsCache(name="genai_embeddings_cache"),
+)
+
+# Asynchronous batch embedding
+embeddings = await vectorizer.aembed_many(
+    ["Hello, world!", "How are you?"], batch_size=2
+)
+```
+
+Initialize the Google GenAI vectorizer.
+
+* **Parameters:**
+  * **model** (*str*) – The embedding model to use. Defaults to
+    ‘gemini-embedding-001’, which works on both backends.
+  * **api_config** (*Optional* *[* *Dict* *]*) – Auth/client configuration. Recognized keys:
+    `backend` ("vertex"|"gemini"), `project_id`, `location`,
+    `credentials` (Vertex), and `api_key` (Gemini). Model-behavior
+    options are the `task_type`/`output_dimensionality` arguments
+    below, not `api_config` keys. Defaults to None.
+  * **dtype** (*str*) – The default datatype to use when embedding text as byte
+    arrays. Used when setting `as_buffer=True`. Defaults to ‘float32’.
+  * **cache** (*Optional* *[*[*EmbeddingsCache*]({{< relref "cache/#embeddingscache" >}}) *]*) – Optional cache for repeated inputs.
+  * **task_type** (*Optional* *[* *str* *]*) – Default embedding task type (e.g.
+    ‘RETRIEVAL_DOCUMENT’, ‘RETRIEVAL_QUERY’). Overridable per call.
+  * **output_dimensionality** (*Optional* *[* *int* *]*) – Request shorter (Matryoshka)
+    embeddings of this width; sets `dims` accordingly. Fixed for the
+    vectorizer’s lifetime (cannot be overridden per call). Note Google does
+    not re-normalize reduced vectors.
+  * **\*\*kwargs** – Additional arguments forwarded to `google.genai.Client`
+    (e.g. `http_options`).
+  * **dims** (*Annotated* *[* *int* *|* *None* *,* *FieldInfo* *(* *annotation=NoneType* *,* *required=True* *,* *metadata=* *[* *Strict* *(* *strict=True* *)* *,* *Gt* *(* *gt=0* *)* *]* *)* *]*)
+* **Raises:**
+  * **ImportError** – If the google-genai library is not installed.
+  * **ValueError** – If a backend cannot be resolved, or an invalid dtype is given.
+
+#### `property backend: str`
+
+‘vertex’ or ‘gemini’.
+
+* **Type:**
+  The resolved backend
+
+#### `model_config: ClassVar[ConfigDict] = {'arbitrary_types_allowed': True}`
+
+Configuration for the model, should be a dictionary conforming to [ConfigDict][pydantic.config.ConfigDict].
+
+#### `property type: str`
+
+Return the type of vectorizer.
+
 ## CohereTextVectorizer
 
 <a id="coheretextvectorizer-api"></a>
@@ -446,8 +572,9 @@ environment variable. User must obtain an API key from Cohere’s website
 ([https://dashboard.cohere.com/](https://dashboard.cohere.com/)). Additionally, the cohere python
 client must be installed with pip install cohere.
 
-The vectorizer supports only synchronous operations, allows for batch
-processing of texts and flexibility in handling preprocessing tasks.
+The vectorizer supports both synchronous and asynchronous operations,
+allows for batch processing of texts and flexibility in handling
+preprocessing tasks.
 
 You can optionally enable caching to improve performance when generating
 embeddings for repeated text inputs.
@@ -499,13 +626,19 @@ Visit [https://cohere.ai/embed](https://cohere.ai/embed) to learn about embeddin
 * **Parameters:**
   * **model** (*str*) – Model to use for embedding. Defaults to ‘embed-english-v3.0’.
   * **api_config** (*Optional* *[* *Dict* *]* *,* *optional*) – Dictionary containing the API key.
-    Defaults to None.
+    Missing or empty keys fall back to the
+    `COHERE_API_KEY` environment variable. Defaults to None.
   * **dtype** (*str*) – the default datatype to use when embedding text as byte arrays.
     Used when setting as_buffer=True in calls to embed() and embed_many().
     ‘float32’ will use Cohere’s float embeddings, ‘int8’ and ‘uint8’ will map
     to Cohere’s corresponding embedding types. Defaults to ‘float32’.
   * **cache** (*Optional* *[*[*EmbeddingsCache*]({{< relref "cache/#embeddingscache" >}}) *]*) – Optional EmbeddingsCache instance to cache embeddings for
     better performance with repeated texts. Defaults to None.
+  * **\*\*kwargs** – Passed to the Cohere `Client` and `AsyncClient`, for
+    example `timeout` or `base_url`. A custom `httpx_client` is
+    synchronous, so it goes to the sync client only and the async
+    methods fall back to it; pass `async_httpx_client` (an
+    `httpx.AsyncClient`) to give the async client its own.
   * **dims** (*Annotated* *[* *int* *|* *None* *,* *FieldInfo* *(* *annotation=NoneType* *,* *required=True* *,* *metadata=* *[* *Strict* *(* *strict=True* *)* *,* *Gt* *(* *gt=0* *)* *]* *)* *]*)
 * **Raises:**
   * **ImportError** – If the cohere library is not installed.
@@ -537,12 +670,13 @@ Bases: `BaseVectorizer`
 The BedrockVectorizer class utilizes Amazon Bedrock’s API to generate
 embeddings for text or image data.
 
-This vectorizer is designed to interact with Amazon Bedrock API,
-requiring AWS credentials for authentication. The credentials can be provided
-directly in the api_config dictionary or through environment variables:
-- AWS_ACCESS_KEY_ID
-- AWS_SECRET_ACCESS_KEY
-- AWS_REGION (defaults to us-east-1)
+Supply explicit AWS credentials in api_config or as constructor keyword
+arguments. When explicit credentials are omitted, each vectorizer uses a
+fresh boto3 session and its default credential chain. The chain can resolve
+credentials from environment variables, shared profiles, AWS IAM Identity
+Center (SSO), assumed IAM roles, containers, or instance metadata, with
+refresh handled by the SDK where supported. The region defaults to
+us-east-1 when neither aws_region nor AWS_REGION is set.
 
 The vectorizer supports synchronous operations with batch processing and
 preprocessing capabilities.
@@ -551,12 +685,13 @@ You can optionally enable caching to improve performance when generating
 embeddings for repeated inputs.
 
 ```python
-# Basic usage with explicit credentials
+# Explicit temporary credentials
 vectorizer = BedrockVectorizer(
     model="amazon.titan-embed-text-v2:0",
     api_config={
         "aws_access_key_id": "your_access_key",
         "aws_secret_access_key": "your_secret_key",
+        "aws_session_token": "your_session_token",
         "aws_region": "us-east-1"
     }
 )
@@ -603,8 +738,9 @@ Initialize the AWS Bedrock Vectorizer.
 * **Parameters:**
   * **model** (*str*) – The Bedrock model ID to use. Defaults to amazon.titan-embed-text-v2:0
   * **api_config** (*Optional* *[* *Dict* *[* *str* *,* *str* *]* *]*) – AWS credentials and config.
-    Can include: aws_access_key_id, aws_secret_access_key, aws_region
-    If not provided, will use environment variables.
+    Can include: aws_access_key_id, aws_secret_access_key,
+    aws_session_token, aws_region. If explicit credentials are omitted,
+    boto3 uses its default credential chain.
   * **dtype** (*str*) – the default datatype to use when embedding text as byte arrays.
     Used when setting as_buffer=True in calls to embed() and embed_many().
     Defaults to ‘float32’.
@@ -612,9 +748,14 @@ Initialize the AWS Bedrock Vectorizer.
     better performance with repeated texts. Defaults to None.
   * **dims** (*Annotated* *[* *int* *|* *None* *,* *FieldInfo* *(* *annotation=NoneType* *,* *required=True* *,* *metadata=* *[* *Strict* *(* *strict=True* *)* *,* *Gt* *(* *gt=0* *)* *]* *)* *]*)
 * **Raises:**
-  * **ValueError** – If credentials are not provided in config or environment.
+  * **ValueError** – If the explicit key pair is incomplete or empty, a session
+        token is supplied without both keys, credential values conflict
+        between api_config and keyword arguments, or the dtype is invalid.
   * **ImportError** – If boto3 is not installed.
-  * **ValueError** – If an invalid dtype is provided.
+  * **botocore.exceptions.NoCredentialsError** – If the SDK cannot find credentials.
+  * **botocore.exceptions.CredentialRetrievalError** – If a provider fails to
+        retrieve credentials. Other SDK credential and login errors also
+        propagate directly.
 
 #### `embed_image(image_path, **kwargs)`
 
@@ -728,8 +869,15 @@ Bases: `BaseVectorizer`
 The VoyageAIVectorizer class utilizes VoyageAI’s API to generate
 embeddings for text and multimodal (text / image / video) data.
 
-This vectorizer is designed to interact with VoyageAI’s /embed and /multimodal_embed APIs,
-requiring an API key for authentication. The key can be provided
+This vectorizer is designed to interact with VoyageAI’s /embed, /multimodal_embed,
+and /contextualized_embed APIs. Any model identifier accepted by VoyageAI can be
+passed via `model` - for example the general-purpose `voyage-4-large` /
+`voyage-4` / `voyage-4-lite` / `voyage-4-nano` family, domain models such
+as `voyage-code-4`, contextualized `voyage-context-4` / `voyage-context-3`
+models, and multimodal `voyage-multimodal-*` models.
+See [https://docs.voyageai.com/docs/embeddings](https://docs.voyageai.com/docs/embeddings) for the current catalog.
+
+It requires an API key for authentication. The key can be provided
 directly in the api_config dictionary or through the VOYAGE_API_KEY
 environment variable. User must obtain an API key from VoyageAI’s website
 ([https://dash.voyageai.com/](https://dash.voyageai.com/)). Additionally, the voyageai python
@@ -757,6 +905,25 @@ query_embedding = vectorizer.embed(
 doc_embeddings = vectorizer.embed_many(
     contents=["your document text", "more document text"],
     input_type="document"
+)
+
+# Contextualized embeddings (voyage-context-* models) - requires voyageai>=0.5.0
+# Each input string is treated as its own document (auto-chunked) and
+# embedded independently: inputs do not influence one another, which keeps
+# the one-embedding-per-input contract and cache determinism intact.
+context_vectorizer = VoyageAIVectorizer(
+    model="voyage-context-4",
+    api_config={"api_key": "your-voyageai-api-key"}
+)
+context_embeddings = context_vectorizer.embed_many(
+    contents=["chunk one", "chunk two", "chunk three"],
+    input_type="document"
+)
+# Retrieval queries use input_type="query"; auto-chunking is a
+# document-only feature, so query inputs are embedded as-is.
+context_query = context_vectorizer.embed(
+    content="your query text here",
+    input_type="query"
 )
 
 # Multimodal usage - requires Pillow and voyageai>=0.3.6
@@ -804,7 +971,8 @@ Visit [https://docs.voyageai.com/docs/embeddings](https://docs.voyageai.com/docs
 * **Parameters:**
   * **model** (*str*) – Model to use for embedding. Defaults to "voyage-3-large".
   * **api_config** (*Optional* *[* *Dict* *]* *,* *optional*) – Dictionary containing the API key.
-    Defaults to None.
+    Missing or empty keys fall back to the
+    `VOYAGE_API_KEY` environment variable. Defaults to None.
   * **dtype** (*str*) – the default datatype to use when embedding content as byte arrays.
     Used when setting as_buffer=True in calls to embed() and embed_many().
     Defaults to ‘float32’.
@@ -819,6 +987,17 @@ Visit [https://docs.voyageai.com/docs/embeddings](https://docs.voyageai.com/docs
 
 - Multimodal models require voyageai>=0.3.6 to be installed for video embeddings, as well as
   : ffmpeg installed on the system. Image embeddings require pillow to be installed.
+- Contextualized (`voyage-context-*`) models require voyageai>=0.5.0. Each input
+  : string is sent as its own document with auto-chunking, so inputs are embedded
+    independently (no cross-input contextualization) and the one-embedding-per-input
+    contract and cache determinism are preserved. A document longer than `chunk_size`
+    (32000 tokens) auto-chunks into multiple chunks but only the first chunk’s embedding
+    is kept; the rest are dropped. `truncation` is not forwarded to the contextualized
+    API (it does not accept it), so it is silently ignored for these models.
+- The plain text embedding path (`embed`/`embed_many` for non-context,
+  : non-multimodal models) uses token-aware batching: inputs are grouped into requests
+    bounded by both the per-model item cap and the model’s per-request token limit, so
+    large inputs are packed efficiently without exceeding VoyageAI’s token budget.
 
 #### `embed_image(image_path, **kwargs)`
 
@@ -839,6 +1018,16 @@ Requires voyageai>=0.3.6 to be installed, as well as ffmpeg to be installed on t
   **video_path** (*str*)
 * **Return type:**
   list[float] | bytes
+
+#### `property is_context: bool`
+
+Whether a contextualized-embedding model (voyage-context-
+
+```
+*
+```
+
+) has been configured.
 
 #### `property is_multimodal: bool`
 
@@ -914,7 +1103,8 @@ Initialize the MistralAI vectorizer.
   * **model** (*str*) – Model to use for embedding. Defaults to
     ‘mistral-embed’.
   * **api_config** (*Optional* *[* *Dict* *]* *,* *optional*) – Dictionary containing the
-    API key. Defaults to None.
+    API key. Missing or empty keys fall back to the
+    `MISTRAL_API_KEY` environment variable. Defaults to None.
   * **dtype** (*str*) – the default datatype to use when embedding text as byte arrays.
     Used when setting as_buffer=True in calls to embed() and embed_many().
     Defaults to ‘float32’.

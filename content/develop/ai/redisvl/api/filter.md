@@ -46,6 +46,16 @@ v = VectorQuery(
 ```
 
 {{< note >}}
+A filter that can match no document, such as `Tag("g") == []`, is
+rendered as a clause that matches nothing. It is kept in an `&`,
+where it narrows the result to nothing, and dropped from a `|`, where
+the other operand already is the result. `*` (from `None`, or
+`!=` an empty collection) constrains nothing and is elided from both
+operators, so `(Tag("f") == None) | (Tag("g") == [])` still matches
+nothing.
+{{< /note >}}
+
+{{< note >}}
 Filter expressions are typically not called directly. Instead they are
 built by combining filter statements using the & and | operators.
 {{< /note >}}
@@ -61,6 +71,28 @@ built by combining filter statements using the & and | operators.
 ### `class Tag(field)`
 
 A Tag filter can be applied to Tag fields
+
+{{< note >}}
+Empty values follow Redis, which has no syntax for an empty set of
+tags. `None` means no constraint and renders `*`. An empty
+collection (`[]`, `()`, `set()`, or one holding only `None`)
+selects no tag, so `==` and `%` match no document: `&` with it
+matches nothing, and `|` leaves the other side’s matches unchanged.
+`!=` an empty collection excludes nothing and renders `*`. `""` is
+a tag of its own, rendered `@field:{""}`. That needs DIALECT 2 or
+later and `INDEXEMPTY` on the field; without `INDEXEMPTY` the
+server rejects it in some query positions and silently returns results
+in others, so do not use it on such a field. `Text` refuses `""`
+because its server-side failure happens even on a correctly indexed
+field; this one only on a field indexed without `INDEXEMPTY`.
+{{< /note >}}
+
+```python
+from redisvl.query.filter import Tag
+
+allowed = (Tag("tenant") == "acme") & (Tag("groups") == user_groups)
+# user_groups == []  ->  matches no document
+```
 
 * **Parameters:**
   **field** (*str*)
@@ -134,6 +166,29 @@ Return the Redis Query string for the Tag filter
 
 A Text is a FilterField representing a text field in a Redis index.
 
+{{< note >}}
+`==` and `!=` match the value as a literal phrase, read the way
+the document’s own text was indexed: punctuation separates terms, and
+a `\` joins what follows it into the term, so `user@x.com`,
+`C:\Users\bob` and `foo\-bar` each match a document holding
+that text, under any query dialect. Stored text with an escaped quote
+(`\"`), or with an escaped backslash before `_` or before
+another escaped backslash, cannot be matched this way, and an index
+with a `LANGUAGE` that tokenizes differently, such as Chinese, may
+miss text the default tokenizer would split. A value that leaves no
+term, such as one of nothing but punctuation or whitespace, raises
+`ValueError`, since it could match no document with `==` and
+would match every document with `!=`. So does a value holding a
+NUL, because the indexer stops reading text there. Stopwords are not
+checked, as they depend on the index: under DIALECT 1 a phrase that
+starts with one is a syntax error, and under later dialects a phrase
+of nothing but stopwords matches no document with `==` and every
+document with `!=`. `%` is the pattern operator and interpolates
+its value untouched.
+{{< /note >}}
+
+An empty string raises `ValueError`; pass `None` for no constraint.
+
 * **Parameters:**
   **field** (*str*)
 
@@ -144,6 +199,9 @@ filters that enforce an exact match on the supplied term(s).
 
 * **Parameters:**
   **other** (*str*) – The text value to filter on.
+* **Raises:**
+  **ValueError** – If the value is empty, holds a NUL, or leaves no
+      searchable term.
 * **Return type:**
   [FilterExpression](#filterexpression)
 
@@ -174,6 +232,14 @@ f = Text("job") % "engineer|doctor" # contains either term in field
 f = Text("job") % "engineer doctor" # contains both terms in field
 ```
 
+{{< note >}}
+The value is interpolated raw, which is what makes `*`, `%%` and
+`|` work. A value carrying a `)` therefore closes this clause and
+has its remainder parsed as query syntax, past any surrounding
+filter. Pass only patterns your own code composes; for a value you
+did not construct, use `==`, which matches it as a literal phrase.
+{{< /note >}}
+
 #### `__ne__(other)`
 
 Create a Text inequality filter expression. These expressions yield
@@ -182,6 +248,9 @@ equality filter expression.
 
 * **Parameters:**
   **other** (*str*) – The text value to filter on.
+* **Raises:**
+  **ValueError** – If the value is empty, holds a NUL, or leaves no
+      searchable term.
 * **Return type:**
   [FilterExpression](#filterexpression)
 
@@ -308,18 +377,38 @@ Return the Redis Query string for the Numeric filter
 Operator for searching values between two numeric values.
 
 * **Parameters:**
-  * **start** (*int*)
-  * **end** (*int*)
-  * **inclusive** (*str*)
+  * **start** (*Union* *[* *int* *,* *float* *]*) – The lower bound of the range.
+  * **end** (*Union* *[* *int* *,* *float* *]*) – The upper bound of the range.
+  * **inclusive** (*str* *,* *optional*) – Which bounds to include: "both",
+    "neither", "left" or "right". Defaults to "both".
+* **Raises:**
+  * **TypeError** – If either bound is not an `int`, a `float`, or
+        another `numbers.Real`. numpy scalars qualify; `Decimal`
+        and `str` do not.
+  * **ValueError** – If either bound is NaN, or if `inclusive` is not one
+        of the four accepted values.
 * **Return type:**
   [FilterExpression](#filterexpression)
+
+```python
+from redisvl.query.filter import Num
+
+f = Num("age").between(18, 65)
+f = Num("age").between(18, 65, inclusive="neither")
+```
 
 ## Geo
 
 ### `class Geo(field)`
 
-A Geo is a FilterField representing a geographic (lat/lon) field in a
-Redis index.
+A Geo is a FilterField representing a geographic (longitude, latitude)
+field in a Redis index.
+
+{{< note >}}
+Redis indexes latitudes only within +/-85.05112878 degrees (EPSG:900913).
+A document or a query center nearer a pole than that is silently
+excluded: the query returns no error and no results, at any radius.
+{{< /note >}}
 
 * **Parameters:**
   **field** (*str*)
@@ -370,21 +459,160 @@ A GeoRadius is a GeoSpec representing a geographic radius.
 Create a GeoRadius specification (GeoSpec)
 
 * **Parameters:**
-  * **longitude** (*float*) – The longitude of the center of the radius.
-  * **latitude** (*float*) – The latitude of the center of the radius.
-  * **radius** (*int* *,* *optional*) – The radius of the circle. Defaults to 1.
+  * **longitude** (*float*) – The longitude of the center of the radius, in
+    degrees, from -180 to 180.
+  * **latitude** (*float*) – The latitude of the center of the radius, in
+    degrees, from -90 to 90.
+  * **radius** (*float* *,* *optional*) – The radius of the circle, in `unit`,
+    greater than 0. Fractional radii are sent as given, so 0.5 with
+    a unit of "km" is half a kilometre. Defaults to 1.
   * **unit** (*str* *,* *optional*) – The unit of the radius. Defaults to "km".
 * **Raises:**
-  **ValueError** – If the unit is not one of "m", "km", "mi", or "ft".
+  * **TypeError** – If a coordinate or the radius is not an `int`, a
+        `float`, or another `numbers.Real`. numpy scalars qualify;
+        `Decimal` and `str` do not.
+  * **ValueError** – If a coordinate is NaN, infinite, or outside its range,
+        if the radius is NaN, infinite, or not greater than 0, or if
+        the unit is not a string spelling one of "m", "km", "mi", or
+        "ft".
 
 #### `__init__(longitude, latitude, radius=1, unit='km')`
 
 Create a GeoRadius specification (GeoSpec)
 
 * **Parameters:**
-  * **longitude** (*float*) – The longitude of the center of the radius.
-  * **latitude** (*float*) – The latitude of the center of the radius.
-  * **radius** (*int* *,* *optional*) – The radius of the circle. Defaults to 1.
+  * **longitude** (*float*) – The longitude of the center of the radius, in
+    degrees, from -180 to 180.
+  * **latitude** (*float*) – The latitude of the center of the radius, in
+    degrees, from -90 to 90.
+  * **radius** (*float* *,* *optional*) – The radius of the circle, in `unit`,
+    greater than 0. Fractional radii are sent as given, so 0.5 with
+    a unit of "km" is half a kilometre. Defaults to 1.
   * **unit** (*str* *,* *optional*) – The unit of the radius. Defaults to "km".
 * **Raises:**
-  **ValueError** – If the unit is not one of "m", "km", "mi", or "ft".
+  * **TypeError** – If a coordinate or the radius is not an `int`, a
+        `float`, or another `numbers.Real`. numpy scalars qualify;
+        `Decimal` and `str` do not.
+  * **ValueError** – If a coordinate is NaN, infinite, or outside its range,
+        if the radius is NaN, infinite, or not greater than 0, or if
+        the unit is not a string spelling one of "m", "km", "mi", or
+        "ft".
+
+## Timestamp
+
+### `class Timestamp(field)`
+
+A timestamp filter for querying date/time fields in Redis.
+
+This filter can handle various date and time formats, including:
+- datetime objects (with or without timezone)
+- date objects
+- ISO-8601 formatted strings
+- Unix timestamps (as integers or floats)
+
+All timestamps are converted to Unix timestamps in UTC for consistency.
+Bare date values and date-only ISO strings are anchored to the UTC calendar
+day, not the host’s local day, and naive datetimes are read as UTC.
+
+* **Parameters:**
+  **field** (*str*)
+
+#### `__eq__(other)`
+
+Filter for timestamps equal to the specified value.
+For date objects (without time), this matches the entire UTC calendar
+day, from 00:00:00 to 23:59:59.999999 UTC.
+
+* **Parameters:**
+  **other** (*datetime* *|* *date* *|* *str* *|* *int* *|* *float*) – A datetime, date, ISO string, or Unix timestamp
+* **Returns:**
+  The filter object for method chaining
+* **Return type:**
+  self
+
+#### `__ge__(other)`
+
+Filter for timestamps greater than or equal to the specified value.
+
+For a bare date (or date-only ISO string), this means from the *start* of
+that UTC day, so the day itself is included.
+
+* **Parameters:**
+  **other** – A datetime, date, ISO string, or Unix timestamp
+* **Returns:**
+  The filter object for method chaining
+* **Return type:**
+  self
+
+#### `__gt__(other)`
+
+Filter for timestamps greater than the specified value.
+
+For a bare date (or date-only ISO string), this means after the *end* of
+that UTC day, so the day itself is excluded.
+
+* **Parameters:**
+  **other** – A datetime, date, ISO string, or Unix timestamp
+* **Returns:**
+  The filter object for method chaining
+* **Return type:**
+  self
+
+#### `__le__(other)`
+
+Filter for timestamps less than or equal to the specified value.
+
+For a bare date (or date-only ISO string), this means through the *end* of
+that UTC day, so the day itself is included.
+
+* **Parameters:**
+  **other** – A datetime, date, ISO string, or Unix timestamp
+* **Returns:**
+  The filter object for method chaining
+* **Return type:**
+  self
+
+#### `__lt__(other)`
+
+Filter for timestamps less than the specified value.
+
+For a bare date (or date-only ISO string), this means before the *start*
+of that UTC day, so the day itself is excluded.
+
+* **Parameters:**
+  **other** – A datetime, date, ISO string, or Unix timestamp
+* **Returns:**
+  The filter object for method chaining
+* **Return type:**
+  self
+
+#### `__ne__(other)`
+
+Filter for timestamps not equal to the specified value.
+For date objects (without time), this excludes the entire UTC calendar
+day, from 00:00:00 to 23:59:59.999999 UTC.
+
+* **Parameters:**
+  **other** (*datetime* *|* *date* *|* *str* *|* *int* *|* *float*) – A datetime, date, ISO string, or Unix timestamp
+* **Returns:**
+  The filter object for method chaining
+* **Return type:**
+  self
+
+#### `between(start, end, inclusive='both')`
+
+Filter for timestamps between start and end (inclusive).
+
+Bare dates (and date-only ISO strings) span whole UTC calendar days:
+start anchors to 00:00:00 of its day and end to 23:59:59.999999 of its
+day, so both endpoint days are covered in full.
+
+* **Parameters:**
+  * **start** – A datetime, date, ISO string, or Unix timestamp
+  * **end** – A datetime, date, ISO string, or Unix timestamp
+  * **inclusive** (*str*) – Which endpoints to include – "both" (default), "left",
+    "right", or "neither".
+* **Returns:**
+  The filter object for method chaining
+* **Return type:**
+  self
